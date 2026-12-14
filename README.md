@@ -10,4 +10,4 @@
 
 Windows 手机协作需要带 Tk 的 Python 3.12 和 cryptography、sympy。运行 python tools/phone_host.py --build 在桌面生成绑定本机证书的安装包，再运行 python tools/phone_host.py。只在可信局域网使用。手机端本机引擎导入 connect 包，配对后可取题、交题和验算。
 
-本快照未收录个人素材、运行时数据、私人配置、历史备份和原仓库 Git 历史。完整部署还依赖本机 DSH、QQ 环境及个人配置。请保持仓库私有。
+本快照未收录个人素材、运行时数据、私人配置、历史备份和原仓库 Git 历史。完整部署还依赖本机 DSH、QQ 环境及个人配置。
