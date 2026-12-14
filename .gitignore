@@ -1,0 +1,17 @@
+state/
+runtime/
+*.local.*
+config*.json
+!config.example.json
+*.pem
+*.key
+*.tgz
+.env*
+*.log
+*.bak*
+__pycache__/
+node_modules/
+data/
+backups/
+*.db
+*.sqlite*

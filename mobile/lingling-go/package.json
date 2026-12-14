@@ -1,0 +1,10 @@
+{
+  "name":"dsh-lingling-link",
+  "version":"1.0.0",
+  "type":"module",
+  "description":"零零接力。检查来自 QQ 的单句摘要，生成带回 QQ 的文本，不联网、不代发、不读屏。",
+  "main":"./index.js",
+  "exports":{".":"./index.js","./package.json":"./package.json"},
+  "files":["index.js","mobile-link.js","cordis.patch.yml","role.txt"],
+  "dsh":{"bundle":{"patch":"./cordis.patch.yml"}}
+}
