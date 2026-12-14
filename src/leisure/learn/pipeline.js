@@ -1,3 +1,4 @@
+import {policy,rankVideos,ledger,recordBrowse,recordSaved} from './scroll.js';
 import {addMediaRecord} from '../store.js';
 import {recentInterests,pickInterest} from '../interest-history.js';
 import { pluginVideo as fetchPluginVideo, pluginComments, pluginDiscover, pluginPreview } from '../plugin-reader.js';
@@ -43,7 +44,14 @@ async function processLocked(bvid, opts) {
   // 同一个 BVID 已经有保存成功的卡片时直接复用，避免受控重跑把同一份学习成果重复写库。
   const already = listCards({ limit: 2000 }).find((c) => c.bvid === bvid && c.status === 'saved');
   if (already) return { ...already, duplicate: true };
+  const metered=(opts.role||'lingling')==='lingling'&&fs.existsSync(path.join(ROOT,'state/leisure/learn/scroll.enabled'));
+  if(metered){
+    const d=ledger();
+    if(d.watched.length>=policy.target||d.spent+d.held>=policy.limit-10000)
+      return {status:'waiting',waitReason:'今日视频目标或模型预算已达',retryAt:Date.parse(d.date+'T00:00:00+08:00')+86400000};
+  }
   const card = newCard({ bvid, title: '' });
+  card.author=String(opts.author||'').slice(0,50);
   card.pool = opts.pool || null;
   card.keyword = opts.keyword || null;
   card.attempts = Math.max(1, Math.min(3, Number(opts.attempts) || 1));
@@ -108,10 +116,10 @@ async function processLocked(bvid, opts) {
   try {
     const model=readJson(path.join(ROOT,'state/leisure/model.json'),{});
     const allowFrames=(opts.role||'lingling')==='lingling' && model.provider==='dashscope' &&
-      /-vl-/i.test(model.model||'qwen3-vl-plus') && listCards({date:beijingDate()}).filter(c=>c.evidence?.frames?.length).length<3;
+      /-vl-/i.test(model.model||'qwen3-vl-plus') && (metered?ledger().visual<policy.visual:listCards({date:beijingDate()}).filter(c=>c.evidence?.frames?.length).length<3);
     const frames=allowFrames?await pluginPreview(bvid):[];
     card.card = await understand({
-      title: card.title, desc: pack.meta.desc, subtitle, pack, frames, role: opts.role || 'lingling'
+      title: card.title, desc: pack.meta.desc, subtitle, pack, frames, metered, role: opts.role || 'lingling'
     });
     if(card.card.visualNote)card.evidence.frames=frames.map(({index,second,sha256})=>({index,second,sha256}));
     card.steps.understand = 'done';
@@ -131,7 +139,9 @@ async function processLocked(bvid, opts) {
   card.status = 'saved';
   // 只记录素材类型，不再用它决定是否值得学（题材不设门槛）
   card.topic = /(省钱|好物|推荐|购买|性价比|种草|优惠)/.test(JSON.stringify(card.card || {})) ? 'life' : 'other';
+  if(metered)card.date=beijingDate();
   saveCard(card);
+  if(metered)recordSaved(card);
   addMediaRecord({kind:'video',source:'dsh-bili-scroll',url:'https://www.bilibili.com/video/'+bvid,bvid,title:card.title,chars:subtitle.length,evidence:{kind:'subtitle',complete:true,sha256:card.evidence.content.sha256},learningCardId:card.id});
   return card;
 }
@@ -189,6 +199,12 @@ async function pickLocked(role) {
   const good = (v) => valid(v) && looksLearnable(v);
   const history=role==='lingling'?listCards({limit:450}):[];
   const {sorted:queue,avoid,refresh}=rotateCandidates(readJson(queueFile,[]).filter(good),history);
+  const browse=(videos,kw)=>{
+    if(role!=='lingling'||!fs.existsSync(path.join(ROOT,'state/leisure/learn/scroll.enabled')))return videos;
+    const ranked=rankVideos(videos,history);
+    recordBrowse(ranked,kw);
+    return ranked;
+  };
   const chooseQueued=()=>{
     const next=queue.shift();
     fs.writeFileSync(queueFile,JSON.stringify(queue),'utf8');return next;
@@ -213,6 +229,7 @@ async function pickLocked(role) {
     catch (e) { if(e.code==='BILI_BUDGET')break;console.log('[learn] 搜索失败 keyword=' + kw + '：' + shortErr(e)); continue; }
     let videos = (found && Array.isArray(found.videos)) ? found.videos : [];
     if (!videos.length) { console.log('[learn] 搜索无结果 keyword=' + kw); continue; }
+    videos=browse(videos,kw);
     let pick = videos.find(good);
     // 缓存结果全都学过了：说明这个关键词的旧结果已用尽，跳过 24h 缓存刷新一次（每关键词每小时最多一次）。
     if (!pick && !queue.length && freshLeft > 0 && budgetStatus().callsLastHour < 45 && Date.now() - (freshAttempts.get(kw) || 0) > FRESH_COOLDOWN_MS) {
@@ -220,26 +237,40 @@ async function pickLocked(role) {
       try { found = await pluginDiscover(kw, 12, { fresh: true }); }
       catch (e) { console.log('[learn] 搜索刷新失败 keyword=' + kw + '：' + shortErr(e)); continue; }
       videos = (found && Array.isArray(found.videos)) ? found.videos : [];
+      videos=browse(videos,kw);
       pick = videos.find(good);
       if (!pick) console.log('[learn] 刷新后仍无新视频 keyword=' + kw);
     }
     if (!pick) continue;
     // 只把合法 BV 写回队列：曾把没有 BV 的条目写进去，导致候选池里长期躺着一条空记录。
     const rest = videos.filter(v => good(v) && v.bvid !== pick.bvid)
-      .map(v => ({bvid: v.bvid, title: v.title, keyword: kw, pool: pool.name}));
+      .map(v => ({bvid: v.bvid, title: v.title, author:v.author, keyword: kw, pool: pool.name}));
     fs.mkdirSync(path.dirname(queueFile),{recursive:true});
     const merged=rotateCandidates([...queue,...rest].filter(v=>v.bvid!==pick.bvid),history).sorted.slice(0,24);
     fs.writeFileSync(queueFile,JSON.stringify(merged),'utf8');
-    return { bvid: pick.bvid, title: pick.title, keyword: kw, pool: pool.name };
+    return { bvid: pick.bvid, title: pick.title, author:pick.author, keyword: kw, pool: pool.name };
   }
   return queue.length ? chooseQueued() : null;
 }
 
+// One lightweight search per interval; no paid inference for browsing.
+export async function browseBatch(){
+ if(!fs.existsSync(path.join(ROOT,'state/leisure/learn/scroll.enabled')))return;
+ const d=ledger();
+ if(d.browse.length>=policy.browse)return;
+ const keys=[...new Set(learnPools().flatMap(p=>p.keywords||[]))].filter(Boolean);
+ const tried=new Set(d.browse.map(v=>v.keyword));
+ const kw=keys.find(k=>!tried.has(k))||pickInterest(keys,[]);
+ if(!kw)return;
+ const result=await pluginDiscover(kw,12);
+ if(Array.isArray(result?.videos))recordBrowse(rankVideos(result.videos,listCards({limit:120})),kw);
+}
 export function learnStatus() {
   const sum = todaySummary();
   const cards = listCards({ date: sum.date, limit: 100 });
   return {
     summary: sum,
+    scroll:fs.existsSync(path.join(ROOT,'state/leisure/learn/scroll.enabled'))?ledger():null,
     reader: 'dsh-bili-scroll 2.3.0（统一调度，插件原自动任务已关闭）',
     budget: budgetStatus(),
     budgetDetail: budgetDetail(),

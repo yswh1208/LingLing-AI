@@ -33,7 +33,9 @@ import { createDailyLifeWorker } from './leisure/daily-life.js';
 import {recentInterests,storyHistory} from './leisure/interest-history.js';
 import { MissedRequests } from './missed-requests.js';
 import {turnPlan,groupBubbles} from './lingling-turn.js';
-import {mobileGuide} from './lingling-mobile.js';
+import {Speech} from './lingling-speech.js';
+import {microGuide} from './micro8086.js';
+import {mobileGuide,automaticGuide} from './lingling-mobile.js';
 import { activityEvidence } from './activity-evidence.js';
 import { prepareVisionImage, MAX_SOURCE_IMAGE_BYTES } from './vision-image.js';
 import { requestedVoice, explainVoiceRequest } from './voice/request.js';
@@ -854,6 +856,16 @@ async function main() {
 
   // ── 群聊黑话/网络用语学习（slang） ──────────────────────────────────────
   let slangEntries = loadSlang(SLANG_FILE);
+  let speech;
+  function forSpeech(fn){
+    if(fixedInstance?.role!=='lingling'||cfg.slang?.enabled!==true)return;
+    try{
+      speech??=new Speech(STATE_DIR,()=>slangEntries,saveSlangStore);
+      return fn(speech);
+    }catch(error){log('[speech] 本次学习已跳过',error?.code||error?.name);}
+  }
+  // B站用词按当前语境挑选，不整表注入。
+  const sharedTerms=()=>cfg.slang?.enabled===false?[]:slangEntries.filter(e=>e.source!=='bili');
   const slangWindows = new Map();       // key -> [{sender,text,time}]：待学习消息窗口
   const slangExtractionCooldowns = new Map(); // key -> timestamp
   const slangSubmitTimes = new Map();   // key -> [timestamp]：AI 提交黑话候选限频（内存态）
@@ -861,6 +873,7 @@ async function main() {
   const slangResearchingIds = new Set(); // 正在研究中的候选 id，防止重复排队
   const learnerSessions = new Set();    // sessionId -> 学习会话（不映射 QQ，不发送）
   const learnerCollectors = new Map();  // sessionId -> turn collector
+  const learnerCalls = new Map();
   const learnerWaiters = new Map();     // sessionId -> [{resolve,reject,timer}]
   // 日记整理会话：每个 QQ 账号一个独立 DSH 会话，避免不同好友的整理上下文互相污染。
   const diarySessions = new Set();
@@ -1253,6 +1266,10 @@ async function main() {
         const idx = arr.findIndex((w) => w.timer === timer);
         if (idx >= 0) arr.splice(idx, 1);
         if (arr.length === 0) learnerWaiters.delete(sessionId);
+        if(learnerSessions.has(sessionId)){
+          learnerCalls.delete(sessionId);
+          void api.callUnary('session/cancel',{sessionId}).catch(()=>log('黑话学习超时，取消请求未成功'));
+        }
         reject(new Error(`等待学习会话 turn 超时(${timeoutMs}ms)`));
       }, timeoutMs);
       const waiter = { resolve, reject, timer };
@@ -1265,9 +1282,13 @@ async function main() {
   async function runSlangExtraction(key) {
     if (cfg.slang?.enabled === false) return;
     if (!dshReady) return;
-    const messages = slangWindows.get(key) ?? [];
+    const messages = (slangWindows.get(key) ?? []).slice();
     const min = Math.max(1, Number(cfg.slang?.extractMinMessages ?? 10));
     if (messages.length < min) return;
+    const consume=()=>{
+      const used=new Set(messages);
+      slangWindows.set(key,(slangWindows.get(key)||[]).filter(m=>!used.has(m)));
+    };
 
     let sessionId;
     try {
@@ -1285,11 +1306,11 @@ async function main() {
         return;
       }
       const output = await waitLearnerTurn(sessionId);
+      if(!cfg.slang.enabled||!slangWindows.has(key))return;
       const items = parseExtractionJson(output);
       if (!items.length) {
         log(`黑话提取：${key} 未发现候选`);
-        const win = slangWindows.get(key) ?? [];
-        slangWindows.set(key, win.slice(messages.length));
+        consume();
         return;
       }
       let added = 0;
@@ -1302,6 +1323,8 @@ async function main() {
         seenContents.add(item.content);
         const idx = Number(item.source_id) - 1;
         const src = Number.isInteger(idx) && idx >= 0 && idx < messages.length ? messages[idx] : null;
+        if(!src||!src.text.includes(item.content)||!/^([一-龥a-zA-Z]{2,10})$/.test(item.content))continue;
+        if(slangEntries.some(e=>e.content===item.content&&e.source==='bili'))continue;
         const evidence = src ? [{ key, sender: src.sender, text: src.text, time: src.time }] : [];
         const result = upsertSlangEntry(slangEntries, item.content, { evidence, countIncrement: 1 });
         if (result.created) added += 1; else updated += 1;
@@ -1309,8 +1332,7 @@ async function main() {
           researchCandidates.push(result.entry);
         }
       }
-      const win = slangWindows.get(key) ?? [];
-      slangWindows.set(key, win.slice(messages.length));
+      consume();
       saveSlangStore();
       log(`黑话提取：${key} 新增 ${added} 条，更新 ${updated} 条`);
       if (researchCandidates.length && cfg.slang?.autoResearch !== false) {
@@ -1329,7 +1351,7 @@ async function main() {
     if (cfg.slang?.enabled === false) return;
     if (!dshReady) return;
     // 过滤掉已经在研究队列里的候选，避免同一批被重复排队研究。
-    const targets = candidates.filter((e) => e && !slangResearchingIds.has(e.id));
+    const targets = candidates.filter(e=>e&&slangEntries.includes(e)&&e.status===SLANG_STATUS.CANDIDATE&&!slangResearchingIds.has(e.id));
     if (!targets.length) return;
     for (const e of targets) slangResearchingIds.add(e.id);
     let sessionId;
@@ -1340,17 +1362,20 @@ async function main() {
       log('黑话研究会话创建失败:', error?.message ?? error);
       return;
     }
-    const promptText = buildResearchPrompt(targets);
+    const promptText = buildResearchPrompt(targets.map(({content})=>({content})))+
+      '\n本批最多两次搜索、两次抓取。重复或失败的链接不要重试。预算用完立即给出 JSON，无法证实就标为未确认。'+
+      '\n只查候选词本身，不得搜索聊天原文、姓名或账号，也不使用之前对话的其他信息。';
     try {
       const accepted = await api.sessions.prompt({ sessionId, mode: 'queue', content: [{ type: 'text', text: promptText }] });
       if (!accepted.result.ok) {
         log(`黑话研究被拒: ${accepted.result.error.code}: ${accepted.result.error.message}`);
         return;
       }
-      const output = await waitLearnerTurn(sessionId);
+      const output = await waitLearnerTurn(sessionId,300000);
+      if(!cfg.slang.enabled)return;
       const results = parseResearchJson(output);
       for (const r of results) {
-        const entry = slangEntries.find((e) => e.content === r.content);
+        const entry = slangEntries.find(e=>e.content===r.content&&e.status===SLANG_STATUS.CANDIDATE&&targets.some(t=>t.id===e.id));
         if (!entry) continue;
         // 只有明确确认（confirmed: true）的结果才写入解释字段；
         // 不确定/未确认的结果保留原状，允许后续再次研究。
@@ -1397,11 +1422,11 @@ async function main() {
     if (cfg.slang?.enabled === false) return;
     if (!key || !plainContent || typeof plainContent !== 'string') return;
     const text = plainContent.trim();
-    if (!text || text.startsWith('/')) return;
+    if (!text || text.startsWith('/')||/https?:|密码|验证码|口令|密钥|手机号|身份证|\d{5,}/i.test(text)) return;
     if (/进入角色扮演|退出角色扮演|切换角色|设置角色|改角色|换角色|关闭角色扮演|开启角色扮演/.test(text)) return;
     if (!slangWindows.has(key)) slangWindows.set(key, []);
     const win = slangWindows.get(key);
-    win.push({ sender: String(sender || '未知'), text: text.slice(0, 200), time: Date.now() });
+    win.push({ sender: '群友', text: text.slice(0, 200), time: Date.now() });
     if (win.length > 80) win.splice(0, win.length - 80);
     maybeQueueSlangExtraction(key);
   }
@@ -1439,7 +1464,7 @@ async function main() {
   // 已确认黑话的公开列表（按出现次数排序，最多 injectMax 条）。
   function confirmedSlangListV2() {
     const max = Math.max(1, Math.min(30, Number(cfg.slang?.injectMax) || 8));
-    return slangEntries
+    return sharedTerms()
       .filter((e) => e.status === SLANG_STATUS.CONFIRMED && e.content && e.meaning)
       .sort((a, b) => (Number(b.count) || 0) - (Number(a.count) || 0))
       .slice(0, max)
@@ -1450,8 +1475,8 @@ async function main() {
     const now = new Date();
     const timeLine = `【当前时间】${now.toLocaleString('zh-CN', { hour12: false })}（${Intl.DateTimeFormat().resolvedOptions().timeZone}）`;
     const parts = [timeLine];
-    if (cfg.slang?.enabled !== false && !isFriendAudience(key)) {
-      const block = buildSlangContext(slangEntries, cfg.slang?.injectMax ?? 8);
+    if (cfg.slang?.enabled !== false && !isFriendAudience(key) && !linglingOwner(key)) {
+      const block = buildSlangContext(sharedTerms(), cfg.slang?.injectMax ?? 8);
       if (block) parts.push(block);
     }
     return parts.join('\n\n') + '\n\n' + promptText;
@@ -1598,8 +1623,16 @@ const teamTasks=new TeamTaskStore(ROOT,{ownerQQ:cfg.ownerQQ,file:process.env.TEA
     const user=st.recentMessages.findLast(m=>m&&!m.isSelf);
     if(user?.isOwner){
       try{
+        const micro=typeof microGuide==='function'&&microGuide(st.recentMessages);
+        if(micro)return {guide:micro};
         const mobile=mobileGuide(ROOT,st.recentMessages);
         if(mobile)return {guide:mobile};
+        if(!plan.tutor&&typeof automaticGuide==='function'){
+          const hint=automaticGuide(ROOT,st.recentMessages);
+          if(hint)plan.guide+='\n'+hint;
+        }
+        const usage=forSpeech(book=>book.guide(user,plan.tutor));
+        if(usage)plan.guide=(plan.guide||'')+'\n'+usage;
       }catch{} // A missing leisure record cannot prevent an ordinary reply.
     }
     if(turnCache?.user===user && turnCache?.context && turnCache?.query===plan.query)
@@ -2100,14 +2133,16 @@ const teamTasks=new TeamTaskStore(ROOT,{ownerQQ:cfg.ownerQQ,file:process.env.TEA
   }
 
   function startLearnScheduler() {
+    const videoTarget=fixedInstance?.role==='lingling'&&fs.existsSync(path.join(STATE_DIR,'leisure/learn/scroll.enabled'))?60:(cfg.learn?.targetPerDay??20);
     if(fixedInstance?.role==='xiayizhou')return null;
     if (learnSchedulerRef) return learnSchedulerRef;
     learnSchedulerRef = createLearnScheduler({
       role: fixedInstance?.role || 'lingling',
-      target: cfg.learn?.targetPerDay ?? 20,
+      target: videoTarget,
       batch: cfg.learn?.batch ?? 3,
       tickMs: 60000,
       onEvent: (e) => {
+        if(e.type==='saved')forSpeech(book=>book.scan());
         if (e.type === 'saved') { log('[learn] 学习完成 ' + e.bvid + (e.adopt ? '（采用）' : '（不采用）')); appendActivity('[learn] 完成 ' + e.bvid); }
         else if(e.type==='waiting'){log('[learn] 请求额度等待，稍后自动继续 '+e.bvid);}
         else if(e.type==='skipped'){log('[learn] 换用其他候选 '+e.bvid+'：'+e.reason);}
@@ -2121,7 +2156,7 @@ const teamTasks=new TeamTaskStore(ROOT,{ownerQQ:cfg.ownerQQ,file:process.env.TEA
     });
     learnSchedulerRef.start();
     const rewriteTimer=setInterval(()=>{backfillXiayizhou().catch(()=>log('[learning] 夏以昼旧卡改写暂未完成，保留原卡，下次重试'));},3600000);rewriteTimer.unref();
-    log('[learn] 评论学习调度器已启动（目标 ' + (cfg.learn?.targetPerDay ?? 20) + '/天）');
+    log('[learn] 评论学习调度器已启动（目标 ' + videoTarget + '/天）');
     return learnSchedulerRef;
   }
   // 把「刷B站」插件的日报转发到主人 QQ；同时强制关闭任何自动评论/私信
@@ -2873,6 +2908,8 @@ if (req.method === 'GET' && url.pathname === '/api/status') {
           file.slang = merged;
           atomicWriteJson(configFile, file);
           cfg.slang = { ...cfg.slang, ...merged };
+          if(!cfg.slang.enabled)slangWindows.clear();
+          else forSpeech(book=>book.scan());
           if (body.learnerPreset !== undefined && String(body.learnerPreset ?? '').trim() !== String(oldPreset ?? '')) {
             invalidateSlangLearnerSession();
             log('黑话学习 preset 已变更，已重置学习会话');
@@ -3995,10 +4032,10 @@ if (req.method === 'GET' && url.pathname === '/api/status') {
             wakeSafety: computeWakeSafetyV2(st.wakeConfig),
             memory: formatMemoryV2(st),
             participation: formatParticipationV2(st),
-            slang: isFriendAudience(key)?{enabled:false,entries:[],block:''}:{
+            slang: (isFriendAudience(key)||linglingOwner(key))?{enabled:linglingOwner(key)&&cfg.slang?.enabled===true,entries:[],block:''}:{
               enabled: cfg.slang?.enabled !== false,
               entries: confirmedSlangListV2(),
-              block: buildSlangContext(slangEntries, cfg.slang?.injectMax ?? 8)
+              block: buildSlangContext(sharedTerms(), cfg.slang?.injectMax ?? 8)
             },
             stickers: isFriendAudience(key)?{enabled:fishMemeSettings(ROOT).enabled,total:fishMemeEntries(ROOT).length,context:buildStickerContext(fishMemeEntries(ROOT),8),unrestricted:fishMemeSettings(ROOT).unrestricted,strategy:fishMemeSettings(ROOT).unrestricted?'可以按语境自主用qq_list_stickers选图、qq_get_sticker_image看图、qq_send_sticker发送，没有固定冷却、配额、每轮一张或同图间隔；看到对方发的有趣表情可以偶尔用qq_collect_sticker收藏，不要每张都收、不收藏私人资料。':'可以按语境选图发送，遵守当前实际限额；看到对方发的有趣表情可以偶尔收藏，不收藏私人资料。'}:{
               enabled: cfg.socialV2?.sticker?.enabled !== false,
@@ -6375,7 +6412,9 @@ if (req.method === 'GET' && url.pathname === '/api/status') {
           if (req.headers['x-agent-token'] && !agentTokenOk(key, req.headers['x-agent-token'])) { sendJson({ ok: false, error: 'agent token 无效' }, 403); return; }
           if (req.headers['x-agent-token'] && !v2SessionAllowed(key)) { sendJson({ ok: false, error: '目标不在当前模式允许范围内' }, 403); return; }
           if (req.headers['x-agent-token'] && !v2ToolEnabled('slangQuery')) { sendJson({ ok: false, error: '工具未启用：qq_slang_query' }, 403); return; }
-          const list = confirmedSlangListV2().filter((e) => {
+          const searchable=cfg.slang?.enabled===false||isFriendAudience(key)?[]:
+            slangEntries.filter(e=>e.status==='confirmed'&&e.meaning&&(e.source!=='bili'||linglingOwner(key)));
+          const list = searchable.filter((e) => {
             if (!q) return true;
             return e.content.toLowerCase().includes(q)
               || e.meaning.toLowerCase().includes(q)
@@ -6386,8 +6425,8 @@ if (req.method === 'GET' && url.pathname === '/api/status') {
             ok: true,
             key,
             total: list.length,
-            entries: list,
-            block: buildSlangContext(slangEntries, cfg.slang?.injectMax ?? 8)
+            entries: list.slice(0,cfg.slang?.injectMax??8).map(e=>({...publicSlangEntry(e),evidence:[]})),
+            block: buildSlangContext(list, cfg.slang?.injectMax ?? 8)
           });
           return;
         }
@@ -6403,6 +6442,9 @@ if (req.method === 'GET' && url.pathname === '/api/status') {
           if (req.headers['x-agent-token'] && !v2ToolEnabled('slangSubmit')) { sendJson({ ok: false, error: '工具未启用：qq_slang_submit' }, 403); return; }
           if (cfg.slang?.enabled === false) { sendJson({ ok: false, error: '黑话学习已关闭（slang.enabled=false）' }, 403); return; }
           if (!content) { sendJson({ ok: false, error: 'content 不能为空' }, 400); return; }
+          if(fixedInstance?.role==='lingling'&&(!key.startsWith('group:')||!/^[一-龥a-zA-Z]{2,10}$/.test(content))){
+            sendJson({ok:false,error:'共享黑话库只允许提交群聊短词，私聊由本机独立处理'},400);return;
+          }
           if (content.length > 50) { sendJson({ ok: false, error: '黑话词条过长（最多 50 字）' }, 400); return; }
           if (!allowSlangSubmit(key)) { sendJson({ ok: false, error: '黑话提交过于频繁，请稍后再试' }, 429); return; }
           const existing = slangEntries.find((e) => e.content === content);
@@ -9119,7 +9161,11 @@ if (req.method === 'GET' && url.pathname === '/api/status') {
     if (st.recentMessages.length > recentLimit) st.recentMessages.splice(0, st.recentMessages.length - recentLimit);
     st.unread.push(msg);
     if (st.unread.length > unreadLimit) st.unread.splice(0, st.unread.length - unreadLimit);
-    if(linglingOwner(key)&&!socialV2.paused)prepareOwnerTurn(st,msg);
+    if(linglingOwner(key)&&!socialV2.paused){
+      prepareOwnerTurn(st,msg);
+      if(msg.isOwner)try{automaticGuide(ROOT,[msg])}catch{log('共享记忆暂不可用')}
+      if(msg.isOwner)forSpeech(book=>book.observe(msg,turnPlan(st.recentMessages).tutor));
+    }
     const lowerPlain = String(plainContent ?? textContent ?? '');
     for (const t of st.activeTopics || []) {
       if (!t || typeof t !== 'object') continue;
@@ -9178,6 +9224,7 @@ if (req.method === 'GET' && url.pathname === '/api/status') {
     const now = Date.now();
     const recentLimit = Number(cfg.socialV2?.context?.recentLimit) || 100;
     const list = Array.isArray(messages) ? messages : [];
+    if(linglingOwner(key)&&!socialV2.paused)forSpeech(book=>book.sent(list));
     for (let i = 0; i < list.length; i++) {
       const text = redactKnownTokensOnly(String(list[i] ?? '')).slice(0, 200);
       st.recentMessages.push({
@@ -10349,7 +10396,7 @@ if (req.method === 'GET' && url.pathname === '/api/status') {
       // 主号说“停/够了/别聊了”就关百合通道，“你俩继续”就开；命中后不再唤醒模型。
       if (isOwner && kind === 'private' && await maybePeerPolicyFromText(key, plainContent)) return;
       // 二代同样收集群聊黑话学习素材（AI 自主提交之外，桥接仍自动提取高频陌生词）
-      if (kind === 'group') feedSlangWindow(key, sender, plainContent);
+      if (kind === 'group'&&!senderIsTeamBot&&!socialV2.paused) feedSlangWindow(key, sender, plainContent);
       // 机器人同伴在群里说的话已进入上下文，但不触发唤醒/不产生自动回复，防止三号互相接力。
       if (senderIsTeamBot) {
         appendActivity(`${key} [reserved2] 其他机器人 ${event.user_id} 的消息只入库不唤醒：${textContent.slice(0, 60)}`);
@@ -10734,10 +10781,19 @@ if (req.method === 'GET' && url.pathname === '/api/status') {
             if (!key) {
               // 黑话学习 / 日记整理会话：只收集 turn，不发送 QQ，并唤醒等待中的后台任务。
               if (learnerSessions.has(frame.sessionId) || diarySessions.has(frame.sessionId)) {
+                if(learnerSessions.has(frame.sessionId)&&frame.event.type==='tool/call'){
+                  const count=(learnerCalls.get(frame.sessionId)||0)+1;
+                  learnerCalls.set(frame.sessionId,count);
+                  if(count===13){
+                    log('黑话学习工具次数已达上限，结束本轮，保留候选。');
+                    void api.callUnary('session/cancel',{sessionId:frame.sessionId}).catch(()=>log('学习任务停止失败'));
+                  }
+                }
                 const learnerCollector = learnerCollectors.get(frame.sessionId) ?? createTurnCollector();
                 learnerCollectors.set(frame.sessionId, learnerCollector);
                 const learnerEnded = learnerCollector.push(frame.event);
                 if (learnerEnded) {
+                  learnerCalls.delete(frame.sessionId);
                   learnerCollectors.delete(frame.sessionId);
                   const waiters = learnerWaiters.get(frame.sessionId) ?? [];
                   const waiter = waiters.shift();
@@ -11570,6 +11626,21 @@ if (req.method === 'GET' && url.pathname === '/api/status') {
   startConsoleServer();
   try { startBiliForward(); } catch (error) { log('[bili] 转发启动失败：' + (error?.message ?? error)); }
   try { startPhoneScheduler(); } catch (error) { log('[phone] 调度器启动失败：' + (error?.message ?? error)); }
+  forSpeech(book=>book.scan());
+  if(fixedInstance?.role==='lingling'){
+    setInterval(()=>forSpeech(book=>book.scan()),6*3600000).unref();
+    // Research only repeated public abbreviations. No raw comments in the query.
+    let lastPublicResearch=0;
+    const checkWords=()=>{
+      if(!dshReady||!cfg.slang?.enabled||!cfg.slang.autoResearch||socialV2.paused||currentMode!=='reserved2'||Date.now()-lastPublicResearch<6*3600000)return;
+      const batch=slangEntries.filter(e=>e.source==='bili'&&e.status==='candidate'&&!e.meaning&&!slangResearchingIds.has(e.id)&&e.count>=6&&/^[a-z]{3,6}$/.test(e.content)).slice(0,3);
+      if(!batch.length)return;
+      lastPublicResearch=Date.now();
+      queueSlangTask(()=>cfg.slang?.autoResearch&&currentMode==='reserved2'&&!socialV2.paused
+        ?runSlangResearch(batch.filter(e=>!e.meaning&&slangEntries.includes(e))):undefined);
+    };
+    setInterval(checkWords,90000).unref();
+  }
   try { startLearnScheduler(); } catch (error) { log('[learn] 调度器启动失败：' + (error?.message ?? error)); }
   // 启动日记后台整理：电脑停机期间不会生成任何虚构经历，只在启动后补整理档案里已有的真实记录。
   diary.start();

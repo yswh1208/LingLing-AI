@@ -1,4 +1,4 @@
-import datetime as dt, hashlib, http.server, io, ipaddress, json, os, re, secrets, ssl, subprocess, sys, tarfile, threading, time
+import shutil, datetime as dt, hashlib, http.server, io, ipaddress, json, os, re, secrets, ssl, subprocess, sys, tarfile, threading, time
 from pathlib import Path
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization as ser
@@ -34,8 +34,8 @@ def build(home,dest):
            .add_extension(x509.BasicConstraints(ca=False,path_length=None),True).sign(k,hashes.SHA256()))
         crt.write_bytes(c.public_bytes(ser.Encoding.PEM))
     meta=json.loads((ROOT/'mobile/lingling-go/package.json').read_text('utf8'))
-    meta.update(name='dsh-lingling-connect',description='零零局域网配对、接题与验算',files=['index.js','desktop.pem','cordis.patch.yml'])
-    pkg=dest/'dsh-lingling-connect-1.0.0.tgz'
+    meta.update(version='2.1.0',name='dsh-lingling-connect',description='零零局域网或 Tailscale 配对、接题与验算',files=['index.js','desktop.pem','cordis.patch.yml'])
+    pkg=dest/'dsh-lingling-connect-2.1.0.tgz'
     with tarfile.open(pkg,'w:gz',format=tarfile.USTAR_FORMAT) as tar:
         for name,data in {'package.json':json.dumps(meta).encode(),'index.js':(ROOT/'mobile/connect/index.js').read_bytes(),
                           'desktop.pem':crt.read_bytes(),'cordis.patch.yml':b'- insert:\n    - id: lingling-connect\n      name: dsh-lingling-connect\n'}.items():
@@ -50,6 +50,7 @@ class Session:
         state.mkdir(parents=True,exist_ok=True)
         self.lock=threading.Lock()
         self.end=now()+3600000
+        self.share=False
         self.pending=self.active=''
         self.deadline=0
     def tick(self):
@@ -80,6 +81,15 @@ class Session:
                 return dict(ok=False,pending=self.pending==digest,message='核对电脑显示的配对码，一致才允许。若无配对码请一分钟后重试。')
             if not secrets.compare_digest(self.active,digest):return dict(ok=False,error='尚未授权，请检查电脑窗口。')
             if a=='配对':return dict(ok=True)
+            if a in ('共享记忆','查看共享','自动记忆','更正共享'):
+                if not self.share:return dict(ok=False,error='请在电脑开启协作前勾选共享记忆')
+                node=shutil.which('node.exe') or Path.home()/'.cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin/node.exe'
+                payload=json.dumps([str(self.state.parent.parent),a,d.get('topic'),d.get('note')])
+                code="import {sharedNote} from './src/lingling-mobile.js';import fs from 'node:fs';const [root,...args]=JSON.parse(fs.readFileSync(0,'utf8'));console.log(JSON.stringify(sharedNote(root,'手机',...args)))"
+                try:
+                    out=subprocess.check_output([str(node),'--input-type=module','-e',code],cwd=ROOT,input=payload,encoding='utf8',timeout=5,creationflags=subprocess.CREATE_NO_WINDOW)
+                    return json.loads(out)
+                except (OSError,ValueError,subprocess.SubprocessError):return dict(ok=False,error='电脑端记忆库暂不可用')
             task=read(self.state/'task.json')
             valid=task.get('session')==self.sid and task.get('until',0)>now() and read(self.state/'answer.json').get('id')!=task.get('id')
             if a=='任务':
@@ -139,13 +149,23 @@ def gui():
         l=tk.Label(w,text=s,font=('Microsoft YaHei UI',size),bg='#f4f6ff',fg='#223460',justify='left')
         l.pack(anchor='w',pady=6)
         return l
-    label('手机看题   /   本机引擎',18)
-    label('只在可信的同一 Wi-Fi 使用。关闭窗口即断开，最长 60 分钟。\n首次请在手机导入 dsh-lingling-connect-1.0.0.tgz。')
-    ip=subprocess.check_output(['powershell.exe','-NoProfile','-Command',"(Get-NetIPAddress -InterfaceAlias WLAN -AddressFamily IPv4 -ErrorAction SilentlyContinue | Select-Object -First 1).IPAddress; exit 0"],creationflags=subprocess.CREATE_NO_WINDOW).decode().strip()
+    label('手机看题与共享记忆',18)
+    label('默认连接 60 分钟，关闭窗口即断开。跨网需两端连接同一 Tailscale 网络。\n首次请在手机导入 dsh-lingling-connect-2.1.0.tgz。')
+    def lookup(alias):
+        try:
+            return subprocess.check_output(['powershell.exe','-NoProfile','-Command',f"(Get-NetIPAddress -InterfaceAlias '{alias}' -AddressFamily IPv4 -ErrorAction SilentlyContinue | Select-Object -First 1).IPAddress; exit 0"],creationflags=subprocess.CREATE_NO_WINDOW,timeout=6).decode().strip()
+        except (OSError,subprocess.SubprocessError,UnicodeError):return ''
+    ip=lookup('WLAN')
+    extended=tk.BooleanVar(value=False)
+    duration=tk.Checkbutton(w,text='本次延长至 12 小时（电脑需保持唤醒）',variable=extended,bg='#f4f6ff')
+    duration.pack(anchor='w')
+    share=tk.BooleanVar(value=False)
+    check=tk.Checkbutton(w,text='本次允许配对手机自动读写六个共享话题（保留多条，断开后记录保留）',variable=share,bg='#f4f6ff')
+    check.pack(anchor='w')
     entry=tk.Entry(w,font=('Consolas',15))
     entry.insert(0,ip)
     entry.pack(anchor='w')
-    status=label('确认上方为电脑 Wi-Fi 地址后开启。')
+    status=label('默认使用 Wi-Fi，出门前可选择 Tailscale 地址配对。')
     code=label('',16)
     srv=None
     def stop():
@@ -177,10 +197,16 @@ def gui():
         ipaddr=entry.get().strip()
         try:
             addr=ipaddress.IPv4Address(ipaddr)
-            if not any(addr in ipaddress.ip_network(net) for net in ['192.168.1.10/8','192.168.1.10/16','172.16.0.0/12']):raise ValueError()
+            if addr in ipaddress.ip_network('100.64.0.0/10'):
+                if ipaddr!=lookup('Tailscale'):raise ValueError()
+            elif not any(addr in ipaddress.ip_network(net) for net in ['10.0.0.0/8','192.168.0.0/16','172.16.0.0/12']):raise ValueError()
             srv=server(ipaddr,38642,HOME,STATE)
+            if extended.get():srv.session.end=now()+12*3600000
+            for widget in (duration,lan,vpn):widget.config(state='disabled')
+            srv.session.share=share.get()
+            check.config(state="disabled")
         except (OSError,ValueError):
-            return messagebox.showerror('无法开启','请检查 Wi-Fi 地址、证书，或是否已开启另一个窗口。')
+            return messagebox.showerror('无法开启','请检查本机 Wi-Fi 或 Tailscale 地址、证书，或是否已开启另一个窗口。')
         entry.config(state='readonly')
         begin.config(state='disabled')
         threading.Thread(target=srv.serve_forever,daemon=True).start()
@@ -189,6 +215,15 @@ def gui():
         b=tk.Button(w,text=s,command=fn,font=('Microsoft YaHei UI',12),padx=14,pady=6)
         b.pack(fill='x',pady=4)
         return b
+    def select_address(alias):
+        value=lookup(alias)
+        if not value:
+            return messagebox.showinfo('未找到地址','请在电脑和手机登录同一 Tailscale 网络后重试。' if alias=='Tailscale' else '请检查 Wi-Fi 连接。')
+        entry.delete(0,'end')
+        entry.insert(0,value)
+        status.config(text='已选择 '+alias+'，请开启协作并在手机配对。')
+    vpn=button('跨网 · 使用 Tailscale 地址',lambda:select_address('Tailscale'))
+    lan=button('本地 · 使用 Wi-Fi 地址',lambda:select_address('WLAN'))
     begin=button('开启本次协作',start)
     allow=button('配对码一致，允许这台手机',lambda:srv.session.approve(code.cget('text')))
     allow.config(state='disabled')

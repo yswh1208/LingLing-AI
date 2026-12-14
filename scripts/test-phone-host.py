@@ -16,7 +16,7 @@ import {client,apply} from './package/index.js';
 import {readFileSync} from 'node:fs';
 import {createInterface} from 'node:readline';
 import assert from 'node:assert/strict';
-const {mobileGuide,phoneTask}=await import(process.argv[1]);
+const {mobileGuide,phoneTask,sharedNote}=await import(process.argv[1]);
 apply({effect:f=>f(),tools:{register:t=>assert.equal(t.name,'lingling_connect')}});
 const ca=readFileSync('package/desktop.pem'),port=+process.argv[2];
 const c=client(ca,port,true),pair={action:'配对',address:'127.0.0.1'};
@@ -33,6 +33,29 @@ for await(const line of lines){
  const start=Date.now();
  const guide=(plain,isOwner=true,time=start)=>mobileGuide('.', [{plain,time,isOwner}]);
  assert.equal(guide('手机看题',false),'');
+ const topic='计划',action='共享记忆';
+ assert.match(guide('共享记忆 计划 周末去图书馆'),/周末去图书馆/);
+ assert.equal((await c({action:'查看共享',topic})).record.note,'周末去图书馆');
+ assert(!(await c({action,topic,note:'验证码123456'})).ok);
+ assert((await c({action,topic,note:'周末看书'})).ok);
+ assert.equal(sharedNote('.','桌面','查看共享',topic).record.note,'周末看书');
+ assert.match(guide('共享记忆 计划 周末去图书馆'),/较新/);
+ await new Promise(resolve=>setTimeout(resolve,10));
+ assert(sharedNote('.','桌面',action,topic,'周末复习').ok);
+ assert.match(guide('接着聊 计划'),/周末复习/);
+ await new Promise(resolve=>setTimeout(resolve,10));
+ assert.match(guide('忘掉共享 计划',true,Date.now()),/removed/);
+ assert.equal((await c({action:'查看共享',topic})).record,null);
+ const auto=note=>c({action:'自动记忆',note});
+ assert(!(await auto('我的密码是123456')).ok);
+ assert(!(await auto('我明天去图书馆吗？')).ok);
+ assert((await auto('我明天去图书馆')).ok);
+ assert((await auto('周末复习电路')).ok);
+ assert.equal((await c({action:'查看共享',topic})).records.length,2);
+ assert((await c({action:'更正共享',topic,note:'周末复习数学'})).ok);
+ const result=sharedNote('.','桌面','查看共享',topic);
+ assert.equal(result.records.length,2);
+ assert.equal(result.record.note,'周末复习数学');
  assert.match(guide('手机看题'),/已创建/);
  assert.match(guide('手机看题'),/正在等/);
  assert.match(phoneTask('.','手机结果','desktop'),/另一个/);
@@ -58,6 +81,8 @@ for await(const line of lines){
     assert not s.active
     s.approve(code)
     assert s.active
+    assert not s.share
+    s.share=True
     p.communicate('continue\n',timeout=25)
     assert p.returncode==0
     s.end=0

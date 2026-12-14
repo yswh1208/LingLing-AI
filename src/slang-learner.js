@@ -47,7 +47,7 @@ export function normalizeSlangEntry(raw) {
     risk: String(entry.risk ?? '').trim(),
     sources: Array.isArray(entry.sources) ? entry.sources.map((s) => String(s ?? '').trim()).filter(Boolean).slice(-10) : [],
     status,
-    source: entry.source === 'manual' ? 'manual' : 'ai',
+    source: ['manual','bili'].includes(entry.source) ? entry.source : 'ai',
     count: Math.max(0, Number(entry.count) || 0),
     evidence: Array.isArray(entry.evidence) ? entry.evidence.slice(-20) : [],
     lastInferenceCount: Math.max(0, Number(entry.lastInferenceCount) || 0),

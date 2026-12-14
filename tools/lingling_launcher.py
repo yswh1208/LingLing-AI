@@ -557,7 +557,7 @@ class Launcher:
             self.controller.log('检测到后台服务断开，自动补连（保留暂停和登录状态）。')
             self.start()
 
-    def poll(self):
+    def poll(self, once=False):
         if not self.closed and not self.busy and not self.checking:
             self.checking = True
             def check():
@@ -566,7 +566,7 @@ class Launcher:
                 finally:
                     self.events.put(("checked", None))
             threading.Thread(target=check, daemon=True).start()
-        if not self.closed:
+        if not self.closed and not once:
             self.window.after(5000, self.poll)
 
     def drain(self):

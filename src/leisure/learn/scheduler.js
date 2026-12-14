@@ -1,4 +1,4 @@
-import { processVideo, pickNextVideo, learnStatus } from './pipeline.js';
+import { browseBatch,processVideo, pickNextVideo, learnStatus } from './pipeline.js';
 import { todaySummary, listFailures, pendingRetries } from './store.js';
 import { loadProfile } from '../store.js';
 import { status as budgetStatus } from '../bili-budget.js';
@@ -12,14 +12,20 @@ export function createLearnScheduler(opts) {
   const onEvent = o.onEvent || function () {};
   const role = o.role || 'lingling';
   let timer = null;
-  let running = false;
+  let running = false, deferred=null;
   let waitUntil = 0;
 
   async function runBatch() {
     const profile = loadProfile();
     if (!profile.enabled || profile.paused) return;
     const sum = todaySummary();
-    if (sum.videosUnderstood >= target) return;
+    if(sum.videosUnderstood>=target){
+      if(role==='lingling'&&!running&&Date.now()>=waitUntil&&!budgetStatus().cooling){
+        waitUntil=Date.now()+15*60000;
+        await browseBatch();
+      }
+      return;
+    }
     const budget = budgetStatus();
     if (budget.cooling) { onEvent({ type: 'cooldown', minutes: budget.cooldownMinutesLeft }); return; }
     if (Date.now() < waitUntil) return;
@@ -28,6 +34,7 @@ export function createLearnScheduler(opts) {
     let done = 0, completed = 0;
     try {
       while (done < batch) {
+        if(Date.now()<waitUntil)break;
         const s0 = todaySummary();
         if (s0.videosUnderstood >= target) break;
         const b = budgetStatus();
@@ -38,7 +45,7 @@ export function createLearnScheduler(opts) {
           break;
         }
         const retry = pendingRetries().find(f => f.due);
-        const next = retry ? { bvid: retry.bvid, attempts: (retry.attempts || 1) + 1 } : await pickNextVideo(role);
+        const next = deferred || (retry ? { bvid: retry.bvid, attempts: (retry.attempts || 1) + 1 } : await pickNextVideo(role));
         if (!next) {
           onEvent({ type: 'no_candidates' });
           // 没有候选时不要每 60 秒空转：推迟 10 分钟再试，避免日志刷屏和无意义的缓存命中。
@@ -46,7 +53,8 @@ export function createLearnScheduler(opts) {
           break;
         }
         onEvent({ type: 'start', bvid: next.bvid, title: next.title, pool: next.pool });
-        const card = await processVideo(next.bvid, { pool: next.pool, keyword: next.keyword, attempts: next.attempts, role });
+        const card = await processVideo(next.bvid, { pool: next.pool, author:next.author, keyword: next.keyword, attempts: next.attempts, role });
+        deferred=card.status==='waiting'?next:null;
         done++;
         if (card.status === 'saved') { completed++; onEvent({ type: 'saved', bvid: card.bvid, adopt: !!(card.card && card.card.adopt), kind: card.card && card.card.kind }); }
         else if(card.status==='waiting'){waitUntil=card.retryAt||Date.now()+60000;onEvent({type:'waiting',bvid:card.bvid,retryAt:waitUntil});break;}

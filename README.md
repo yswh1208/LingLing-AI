@@ -1,13 +1,21 @@
 # LingLing-AI · 零零
 
-基于 [Derpyu520/qq-bridge](https://github.com/Derpyu520/qq-bridge) 的私人开发快照，基线为 dea3ce8。原项目说明见 [UPSTREAM.md](UPSTREAM.md)。
+基于 [Derpyu520/qq-bridge](https://github.com/Derpyu520/qq-bridge) 的公开开发快照，基线为 dea3ce8。原项目说明见 [UPSTREAM.md](UPSTREAM.md)。
 
 包含 QQ 消息桥接、陪伴与夜间对话逻辑、讲题、阅读、视频笔记、空间动态、桌面工具和 DSH Go 协作插件。此仓库只保存源码，不能还原个人记忆或登录状态。
 
+## 2026-12-15 更新 · 手机协作 2.1
+
+- **共享记忆**。QQ、桌面和 DSH Go 可按话题查阅多条记录，保留时间、来源与重要程度。自动提取仅针对符合规则的短句，手机端依赖模型调用工具。更正会替换该话题最新一条，QQ 的「忘掉共享 计划」会清空计划话题。请先备份本机数据库。
+- **跨网连接**。电脑与手机加入同一 Tailscale 网络后，在电脑协作窗口选择「跨网 · 使用 Tailscale 地址」，按需勾选共享记忆，开启协作。手机本机引擎调用 lingling_connect 配对窗口显示的地址，两端核对配对码。默认 60 分钟，可选 12 小时。电脑须保持唤醒，关闭窗口即断开。无需公网端口转发。
+- **工作台与学习**。更新启动器布局，增加表达学习面板，调整群聊用语学习和 B 站浏览、理解与预算控制，补充 8086 讲题支持。
+
+本次已在 Windows 验证 Node 测试及本地 TLS 配对、共享记忆和交题流程。手机蜂窝网络连接仍待实机验证。仓库不提供预配对安装包，请在自己的电脑生成，勿公开上传证书私钥、个人配置或记忆库。
+
 ## 开发与验证
 
-使用 Node.js 22.13 或更新版本，执行 npm ci 后运行 npm test。基础配置模板为 config.example.json，参考 [上游安装说明](docs/DSH_SETUP.md)。实际部署前需要自行配置账号、许可名单、模型与本机路径。代码内的账号为一致替换的示例值，启动保护和角色绑定也需要对应调整。Edge 语音令牌从环境变量 EDGE_TOKEN 读取。
+使用 Node.js 22.16 或更新版本，执行 npm ci 后运行 npm test。基础配置模板为 config.example.json，参考 [上游安装说明](docs/DSH_SETUP.md)。实际部署前需要自行配置账号、许可名单、模型与本机路径。代码内的账号为一致替换的示例值，启动保护和角色绑定也需要对应调整。Edge 语音令牌从环境变量 EDGE_TOKEN 读取。
 
-Windows 手机协作需要带 Tk 的 Python 3.12 和 cryptography、sympy。运行 python tools/phone_host.py --build 在桌面生成绑定本机证书的安装包，再运行 python tools/phone_host.py。只在可信局域网使用。手机端本机引擎导入 connect 包，配对后可取题、交题和验算。
+Windows 手机协作需要带 Tk 的 Python 3.12 和 cryptography、sympy。运行 python tools/phone_host.py --build 在桌面生成绑定本机证书的安装包，再运行 python tools/phone_host.py。请确保系统 PATH 中可找到 node.exe。使用可信局域网或下方的 Tailscale 方式连接。手机端本机引擎导入 connect 包，配对后可取题、交题和验算。
 
 本快照未收录个人素材、运行时数据、私人配置、历史备份和原仓库 Git 历史。完整部署还依赖本机 DSH、QQ 环境及个人配置。

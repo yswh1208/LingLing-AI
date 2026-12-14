@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import { LEISURE_DIR, ensureDir } from '../paths.js';
 
 const DIR = path.join(LEISURE_DIR, 'learn');
+export const dailyTarget=()=>fs.existsSync(path.join(DIR,'scroll.enabled'))?60:20;
 const CARDS = path.join(DIR, 'cards.jsonl');
 const FAILS = path.join(DIR, 'failures.jsonl');
 const USAGE = path.join(DIR, 'usage.jsonl');
@@ -112,8 +113,8 @@ function bumpDaily(card) {
   let d = {};
   try { d = JSON.parse(fs.readFileSync(DAILY, 'utf8')); } catch {}
   const day = card.date;
-  d[day] = d[day] || { target: 20, readContent: 0, readComments: 0, understood: 0, adopted: 0, expression: 0, failed: 0, videos: [] };
-  const s = d[day];
+  d[day] = d[day] || { target: dailyTarget(), readContent: 0, readComments: 0, understood: 0, adopted: 0, expression: 0, failed: 0, videos: [] };
+  const s = d[day];s.target=dailyTarget();
   if (s.videos.includes(card.bvid)) { ensureDir(DIR); fs.writeFileSync(DAILY, JSON.stringify(d, null, 2), 'utf8'); return; }
   s.videos.push(card.bvid);
   if (card.steps.read_content === 'done') s.readContent++;
@@ -196,7 +197,7 @@ export function todaySummary(date) {
   failed = issues.filter(f=>f.state==='failed'||f.state==='exhausted').length;
   return {
     date: day,
-    target: 20,
+    target: dailyTarget(),
     videosTotal: videos.size,
     historicalUnverified: new Set(rows.filter(c => !fullyRead(c)).map(c => c.bvid)).size,
     videosRead,
@@ -206,7 +207,7 @@ export function todaySummary(date) {
     failed,
     waiting: issues.filter(f=>f.state==='waiting').length,
     skipped: issues.filter(f=>f.state==='skipped').length,
-    gap: Math.max(0, 20 - videosUnderstood)
+    gap: Math.max(0, dailyTarget() - videosUnderstood)
   };
 }
 
